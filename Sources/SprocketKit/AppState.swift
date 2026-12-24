@@ -70,7 +70,7 @@ public final class AppState {
         runs.count > displayLimit || !reposWithMoreHistory.isEmpty
     }
 
-    public let client = GitHubClient()
+    public let client: GitHubClient
     public let auth = AuthStore()
     public let monitor = RunMonitor()
 
@@ -86,6 +86,7 @@ public final class AppState {
     private var longRunAlertTask: Task<Void, Never>?
     private let fastLaneSeconds: Int = 15
     private let longRunAlertIntervalSeconds: Int = 10
+    private var lastFullRefreshAttempt: Date?
     private var lastActionsUsageRefresh: Date?
     private var lastActionsUsageScopeKey: String?
     private var longRunAlertsFired: Set<Int64> = []
@@ -97,8 +98,9 @@ public final class AppState {
 
     public var isPolling: Bool { pollTask != nil }
 
-    public init(settings: AppSettings = AppSettings()) {
+    public init(settings: AppSettings = AppSettings(), client: GitHubClient = GitHubClient()) {
         self.settings = settings
+        self.client = client
         self.density = settings.density
         #if canImport(Network)
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -233,15 +235,14 @@ public final class AppState {
             await client.setToken(creds.token)
             isAuthed = true
             startPolling()
-            startLongRunAlertEvaluation()
         } else {
             stateLog.info("bootstrap — no token in keychain")
         }
     }
 
-    /// Start background polling. Refreshes immediately, then loops with the
-    /// fast-lane cadence when any run is live and `pollingCadenceSeconds`
-    /// otherwise — so the interval is always based on the freshest snapshot.
+    /// Start background polling. Refreshes immediately, then refreshes every
+    /// repo each `pollingCadenceSeconds`. While any run is live, fast-lane ticks
+    /// in between refresh only the repos with live runs.
     public func startPolling() {
         guard pollTask == nil else { return }
         stateLog.info("polling started — base=\(self.settings.pollingCadenceSeconds)s fast=\(self.fastLaneSeconds)s")
@@ -249,10 +250,15 @@ public final class AppState {
             while !Task.isCancelled {
                 guard let self else { return }
                 guard self.isAuthed else { return }
-                await self.refresh()
+                if self.isFullRefreshDue() {
+                    await self.refresh()
+                } else {
+                    await self.refreshLiveRepositories()
+                }
                 if Task.isCancelled { return }
                 let interval = self.nextPollInterval()
-                try? await Task.sleep(for: .seconds(interval))
+                // The tolerance lets macOS batch this wakeup with others.
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(Double(interval) / 10))
             }
         }
     }
@@ -260,20 +266,24 @@ public final class AppState {
     public func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+        lastFullRefreshAttempt = nil
     }
 
     /// Lightweight clock-driven long-run alert checks, independent of polling
     /// and popover visibility. Replaces the old UI timer side effect without
-    /// re-rendering the run list every second.
-    public func startLongRunAlertEvaluation() {
+    /// re-rendering the run list every second. Runs only while a run is live;
+    /// each refresh restarts it when needed.
+    private func startLongRunAlertEvaluation() {
         guard longRunAlertTask == nil else { return }
         longRunAlertTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                guard self.isAuthed else { return }
+                guard self.isAuthed, self.hasLiveRuns else {
+                    self.longRunAlertTask = nil
+                    return
+                }
                 self.evaluateLongRunAlerts(now: Date())
-                if Task.isCancelled { return }
-                try? await Task.sleep(for: .seconds(self.longRunAlertIntervalSeconds))
+                try? await Task.sleep(for: .seconds(self.longRunAlertIntervalSeconds), tolerance: .seconds(2))
             }
         }
     }
@@ -283,14 +293,28 @@ public final class AppState {
         longRunAlertTask = nil
     }
 
+    public var hasLiveRuns: Bool {
+        runs.contains { $0.effective.isLive }
+    }
+
+    private var isSavingBattery: Bool {
+        settings.batterySaver && ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
+
+    private var fullRefreshIntervalSeconds: Int {
+        isSavingBattery ? max(settings.pollingCadenceSeconds, 300) : settings.pollingCadenceSeconds
+    }
+
+    private func isFullRefreshDue(now: Date = Date()) -> Bool {
+        guard hasLiveRuns, let last = lastFullRefreshAttempt else { return true }
+        // A tick that lands just short of the cadence counts as due; otherwise
+        // the full refresh would slip by a whole fast-lane interval.
+        return now.timeIntervalSince(last) >= Double(fullRefreshIntervalSeconds - fastLaneSeconds / 2)
+    }
+
     private func nextPollInterval() -> Int {
-        #if os(macOS)
-        if settings.batterySaver && ProcessInfo.processInfo.isLowPowerModeEnabled {
-            return max(settings.pollingCadenceSeconds, 300)
-        }
-        #endif
-        let anyLive = runs.contains { $0.effective.isLive }
-        return anyLive ? min(fastLaneSeconds, settings.pollingCadenceSeconds) : settings.pollingCadenceSeconds
+        let full = fullRefreshIntervalSeconds
+        return hasLiveRuns && !isSavingBattery ? min(fastLaneSeconds, full) : full
     }
 
     public func setPollingCadenceSeconds(_ seconds: Int) {
@@ -352,7 +376,6 @@ public final class AppState {
                 pendingVerificationURL = nil
                 isAuthed = true
                 startPolling()
-                startLongRunAlertEvaluation()
                 return
             } catch AuthError.authorizationPending {
                 continue
@@ -527,6 +550,7 @@ public final class AppState {
             return
         }
         #endif
+        lastFullRefreshAttempt = Date()
         lastFetchError = nil
         isRefreshing = true
         defer { isRefreshing = false }
@@ -580,11 +604,49 @@ public final class AppState {
             stateLog.info("refresh OK — \(allRuns.count) runs, \(events.count) state changes")
             if !events.isEmpty { onStateChanges?(events) }
             evaluateLongRunAlerts(now: Date())
+            startLongRunAlertEvaluation()
         } catch {
             lastFetchError = "\(error)"
             repositoryRefreshFailures = []
             stateLog.info("refresh failed — \(error)")
         }
+    }
+
+    /// Fast-lane refresh: re-fetch only the repos that have a live run and merge
+    /// the results into the current snapshot. Failures wait for the next full
+    /// refresh, which reports them.
+    func refreshLiveRepositories() async {
+        guard isAuthed else { return }
+        #if canImport(Network)
+        if settings.pauseOnNoNetwork && !networkIsOnline { return }
+        #endif
+        let liveRepos = Set(runs.filter { $0.effective.isLive }.map(\.repo))
+        let candidates = repositories.filter { $0.watching && !$0.muted && liveRepos.contains($0.fullName) }
+        guard !candidates.isEmpty else { return }
+        let fullRefreshAtStart = lastFullRefreshAttempt
+
+        var fetched: [WorkflowRun] = []
+        await withTaskGroup(of: [WorkflowRun].self) { group in
+            for repo in candidates {
+                group.addTask { [client] in
+                    (try? await client.listRuns(repo: repo, perPage: Self.apiPerRepoPage, page: 1)) ?? []
+                }
+            }
+            for await page in group { fetched.append(contentsOf: page) }
+        }
+        // A full refresh that started meanwhile has newer data; don't overwrite it.
+        guard isAuthed, !fetched.isEmpty, lastFullRefreshAttempt == fullRefreshAtStart else { return }
+
+        var byID = Dictionary(runs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for run in fetched { byID[run.id] = run }
+        let merged = byID.values.sorted { $0.startedAt > $1.startedAt }
+        rateLimit = await client.rateLimit
+        guard merged != runs else { return }
+        runs = merged
+        let events = await monitor.ingest(merged)
+        stateLog.info("fast lane — \(candidates.count) repos, \(events.count) state changes")
+        if !events.isEmpty { onStateChanges?(events) }
+        startLongRunAlertEvaluation()
     }
 
     /// Reveal the next chunk of older runs to the UI. First grows `displayLimit`

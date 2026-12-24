@@ -22,20 +22,28 @@ public struct GitHubClientConfig: Sendable {
 /// URLSession-based GitHub client.
 ///
 /// The client keeps a small in-memory conditional-request cache so polling can
-/// send `If-None-Match` and reuse the previous decoded payload when GitHub
-/// replies with `304 Not Modified`.
+/// send `If-None-Match` and reuse the previous decoded value when GitHub
+/// replies with `304 Not Modified`. It keeps decoded values, not response
+/// bodies: re-parsing unchanged JSON on every poll dominated idle CPU.
 public actor GitHubClient {
     public var config: GitHubClientConfig
     private let session: URLSession
     private var token: String?
-    private var etags: [URL: String] = [:]
-    private var responseCache: [URL: Data] = [:]
+    private var conditionalCache: [URL: (etag: String, value: any Sendable)] = [:]
     private(set) public var rateLimit: RateLimit?
 
-    public init(config: GitHubClientConfig = .init(), session: URLSession = .shared) {
+    public init(config: GitHubClientConfig = .init(), session: URLSession = GitHubClient.uncachedSession) {
         self.config = config
         self.session = session
     }
+
+    /// `URLSession.shared` writes every API response to disk, but `makeRequest`
+    /// never reads that cache back.
+    public static let uncachedSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
 
     public func setToken(_ token: String?) {
         guard self.token != token else { return }
@@ -141,10 +149,11 @@ public actor GitHubClient {
 
     public func currentUser() async throws -> GitHubUser {
         let req = makeRequest(path: "/user")
-        let data = try await fetch(req)
         struct U: Decodable { let login: String; let name: String?; let id: Int; let avatar_url: URL? }
-        let u = try JSONDecoder().decode(U.self, from: data)
-        return GitHubUser(login: u.login, name: u.name, avatarHue: u.id % 360, avatarURL: u.avatar_url)
+        return try await fetch(req) { data in
+            let u = try JSONDecoder().decode(U.self, from: data)
+            return GitHubUser(login: u.login, name: u.name, avatarHue: u.id % 360, avatarURL: u.avatar_url)
+        }
     }
 
     /// `/user/repos?sort=pushed&per_page=N`. Returns repos that have pushed activity recently.
@@ -152,7 +161,6 @@ public actor GitHubClient {
         let perPageClamped = min(max(perPage, 1), 100)
         let pageClamped = max(1, page)
         let req = makeRequest(path: "/user/repos?sort=pushed&per_page=\(perPageClamped)&page=\(pageClamped)&affiliation=owner,collaborator,organization_member")
-        let data = try await fetch(req)
         struct R: Decodable {
             let id: Int64
             let full_name: String
@@ -161,11 +169,12 @@ public actor GitHubClient {
             let owner: Owner
             struct Owner: Decodable { let login: String }
         }
-        let arr = try JSONDecoder().decode([R].self, from: data)
-        return arr.map {
-            Repository(id: $0.id, fullName: $0.full_name, org: $0.owner.login,
-                       isArchived: $0.archived, isFork: $0.fork,
-                       watching: true, muted: false)
+        return try await fetch(req) { data in
+            try JSONDecoder().decode([R].self, from: data).map {
+                Repository(id: $0.id, fullName: $0.full_name, org: $0.owner.login,
+                           isArchived: $0.archived, isFork: $0.fork,
+                           watching: true, muted: false)
+            }
         }
     }
 
@@ -173,7 +182,6 @@ public actor GitHubClient {
     public func listRuns(repo: Repository, perPage: Int = 5, page: Int = 1) async throws -> [WorkflowRun] {
         let pageClamped = max(1, page)
         let req = makeRequest(path: "/repos/\(repo.fullName)/actions/runs?per_page=\(perPage)&page=\(pageClamped)")
-        let data = try await fetch(req)
         struct Envelope: Decodable { let workflow_runs: [Raw] }
         struct Raw: Decodable {
             let id: Int64
@@ -191,32 +199,34 @@ public actor GitHubClient {
             let actor: Actor?
             struct Actor: Decodable { let login: String; let id: Int; let avatar_url: URL? }
         }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        let env = try dec.decode(Envelope.self, from: data)
-        return env.workflow_runs.map { r in
-            let created = r.created_at ?? r.run_started_at ?? r.updated_at ?? Date()
-            let started = r.run_started_at ?? created
-            let updated = r.updated_at ?? started
-            return WorkflowRun(
-                id: r.id,
-                repo: repo.fullName,
-                workflowName: r.name ?? "Workflow",
-                displayTitle: r.display_title ?? "",
-                branch: r.head_branch ?? "",
-                event: r.event ?? "",
-                status: RunStatus(rawValue: r.status ?? "") ?? .completed,
-                conclusion: r.conclusion.flatMap { RunConclusion(rawValue: $0) },
-                runNumber: r.run_number ?? 0,
-                actor: r.actor?.login ?? "",
-                actorHue: (r.actor?.id ?? 0) % 360,
-                actorAvatarURL: r.actor?.avatar_url,
-                startedAt: started,
-                updatedAt: updated,
-                durationSeconds: max(0, Int(updated.timeIntervalSince(started))),
-                htmlURL: r.html_url,
-                createdAt: created
-            )
+        return try await fetch(req) { data in
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            let env = try dec.decode(Envelope.self, from: data)
+            return env.workflow_runs.map { r in
+                let created = r.created_at ?? r.run_started_at ?? r.updated_at ?? Date()
+                let started = r.run_started_at ?? created
+                let updated = r.updated_at ?? started
+                return WorkflowRun(
+                    id: r.id,
+                    repo: repo.fullName,
+                    workflowName: r.name ?? "Workflow",
+                    displayTitle: r.display_title ?? "",
+                    branch: r.head_branch ?? "",
+                    event: r.event ?? "",
+                    status: RunStatus(rawValue: r.status ?? "") ?? .completed,
+                    conclusion: r.conclusion.flatMap { RunConclusion(rawValue: $0) },
+                    runNumber: r.run_number ?? 0,
+                    actor: r.actor?.login ?? "",
+                    actorHue: (r.actor?.id ?? 0) % 360,
+                    actorAvatarURL: r.actor?.avatar_url,
+                    startedAt: started,
+                    updatedAt: updated,
+                    durationSeconds: max(0, Int(updated.timeIntervalSince(started))),
+                    htmlURL: r.html_url,
+                    createdAt: created
+                )
+            }
         }
     }
 
@@ -431,7 +441,7 @@ public actor GitHubClient {
         req.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         req.setValue(config.userAgent, forHTTPHeaderField: "User-Agent")
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        if let etag = etags[req.url!] { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        if let etag = conditionalCache[req.url!]?.etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
         return req
     }
 
@@ -441,22 +451,28 @@ public actor GitHubClient {
         return components.percentEncodedQuery?.data(using: .utf8)
     }
 
-    private func fetch(_ req: URLRequest) async throws -> Data {
+    private func fetch<Value: Sendable>(
+        _ req: URLRequest,
+        decode: (Data) throws -> Value
+    ) async throws -> Value {
         guard let url = req.url else { throw AuthError.invalidResponse }
         let (data, resp) = try await session.data(for: req)
         absorbRateLimit(resp)
 
         guard let http = resp as? HTTPURLResponse else { throw AuthError.invalidResponse }
         if http.statusCode == 304 {
-            guard let cached = responseCache[url] else {
+            guard let cached = conditionalCache[url]?.value as? Value else {
                 throw AuthError.other("HTTP 304 without cached response")
             }
             return cached
         }
 
         try check(resp, data: data)
-        absorbETag(resp, data: data)
-        return data
+        let value = try decode(data)
+        if let etag = http.value(forHTTPHeaderField: "ETag") {
+            conditionalCache[url] = (etag, value)
+        }
+        return value
     }
 
     private func fetchWithoutConditionalCache(_ req: URLRequest) async throws -> Data {
@@ -466,17 +482,8 @@ public actor GitHubClient {
         return data
     }
 
-    private func absorbETag(_ resp: URLResponse, data: Data) {
-        guard let http = resp as? HTTPURLResponse,
-              let url = http.url,
-              let etag = http.value(forHTTPHeaderField: "ETag") else { return }
-        etags[url] = etag
-        responseCache[url] = data
-    }
-
     private func clearConditionalCache() {
-        etags.removeAll()
-        responseCache.removeAll()
+        conditionalCache.removeAll()
     }
 
     private func oauthURL(path: String) -> URL {
