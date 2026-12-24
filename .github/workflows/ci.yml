@@ -11,6 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check release tools
+        run: |
+          for t in gh perl shasum openssl ditto security codesign spctl; do command -v $t || echo "MISSING $t"; done
+          xcrun --find notarytool; xcrun --find stapler
+
       - name: Show toolchain
         run: swift --version
 
