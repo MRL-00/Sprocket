@@ -15,6 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: List installed Xcodes
+        run: |
+          sw_vers
+          DEVELOPER_DIR= xcode-select -p || true
+          for app in /Applications/Xcode*.app $(mdfind 'kMDItemCFBundleIdentifier == "com.apple.dt.Xcode"'); do
+            [ -d "$app" ] && echo "$app $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          done
+          ls -la /Library/Developer/CommandLineTools/usr/bin/swift || true
+          df -h /
+
       - name: Show toolchain
         run: swift --version
 
