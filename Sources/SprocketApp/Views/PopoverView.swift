@@ -418,16 +418,32 @@ private struct RefreshWarningRow: View {
     }
 }
 
+/// Ticks once a second while running; otherwise emits a single entry.
+private struct LiveClock: TimelineSchedule {
+    let isRunning: Bool
+
+    func entries(from startDate: Date, mode: Mode) -> AnyIterator<Date> {
+        var next: Date? = startDate
+        return AnyIterator {
+            defer { next = isRunning ? next?.addingTimeInterval(1) : nil }
+            return next
+        }
+    }
+}
+
 private struct RunListView: View {
     @Environment(AppState.self) private var state
+    @State private var isOnScreen = false
     var body: some View {
-        // TimelineView is render-driven: it stops ticking while the popover
-        // window is hidden, unlike a Timer, which kept re-rendering the whole
-        // list once a second 24/7 and pinned the CPU.
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
+        // Only live runs show a ticking duration. MenuBarExtra keeps this view
+        // alive while the popover is closed and TimelineView keeps ticking
+        // there, so the clock has to stop explicitly.
+        TimelineView(LiveClock(isRunning: isOnScreen && state.hasLiveRuns)) { timeline in
             content(now: timeline.date)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { isOnScreen = true }
+        .onDisappear { isOnScreen = false }
     }
 
     @ViewBuilder

@@ -282,6 +282,64 @@ struct ActionsUsageTests {
         #expect(repos.map(\.fullName) == ["acme/app"])
     }
 
+    @MainActor
+    @Test("fast lane polls only repos with live runs and reports the finish")
+    func fastLanePollsOnlyLiveRepositories() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        var paths: [String] = []
+        StubURLProtocol.handler = { request in
+            paths.append(request.url!.path)
+            let runID = request.url!.path.contains("/acme/live/") ? 1 : 2
+            var body = Self.workflowRunsBody(id: runID)
+            body = body.replacingOccurrences(of: #""queued""#, with: #""completed""#)
+            body = body.replacingOccurrences(of: #""conclusion": null"#, with: #""conclusion": "failure""#)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(body.utf8), response)
+        }
+        let suite = "sprocket.tests.fastlane"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        settings.pauseOnNoNetwork = false
+        let state = AppState(
+            settings: settings,
+            client: GitHubClient(
+                config: GitHubClientConfig(baseURL: URL(string: "https://api.example.test")!),
+                session: URLSession(configuration: config)
+            )
+        )
+        func run(_ id: Int64, _ repo: String, _ status: RunStatus) -> WorkflowRun {
+            WorkflowRun(
+                id: id, repo: repo, workflowName: "CI", displayTitle: "", branch: "main", event: "push",
+                status: status, conclusion: status == .completed ? .success : nil, runNumber: 1,
+                actor: "mattnz", actorHue: 0, startedAt: Date(), updatedAt: Date(), durationSeconds: 0,
+                htmlURL: URL(string: "https://example.com")!
+            )
+        }
+        state.isAuthed = true
+        state.repositories = ["acme/live", "acme/idle"].enumerated().map { index, name in
+            Repository(id: Int64(index), fullName: name, org: "acme", isArchived: false, isFork: false,
+                       watching: true, muted: false)
+        }
+        state.runs = [run(1, "acme/live", .inProgress), run(2, "acme/idle", .completed)]
+        await state.monitor.ingest(state.runs)
+        var events: [RunStateChange] = []
+        state.onStateChanges = { events += $0 }
+
+        await state.refreshLiveRepositories()
+
+        #expect(paths == ["/repos/acme/live/actions/runs"])
+        #expect(Set(state.runs.map(\.id)) == [1, 2])
+        #expect(!state.hasLiveRuns)
+        #expect(events.count == 1)
+        guard case .failed(let finished) = events.first else {
+            Issue.record("expected .failed, got \(events)")
+            return
+        }
+        #expect(finished.id == 1)
+    }
+
     private static func workflowRunsBody(id: Int) -> String {
         """
         {
