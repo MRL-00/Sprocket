@@ -6,7 +6,7 @@ struct PopoverView: View {
     @Environment(AppState.self) private var state
     @Environment(\.openURL) private var openURL
     @Environment(\.openWindow) private var openWindow
-    @State private var didBootstrap = false
+    @State private var didOfferSignIn = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,19 +42,17 @@ struct PopoverView: View {
         .task {
             guard !state.mockMode else { return }
             // Detach so closing the popover doesn't cancel the in-flight refresh.
-            if !didBootstrap {
-                didBootstrap = true
-                Task { @MainActor in
-                    await state.bootstrap()
-                    if !state.isAuthed {
-                        openWindow(id: "welcome")
-                        AppWindowController.bringWelcomeToFrontAfterOpen()
-                    }
+            Task { @MainActor in
+                await state.bootstrap()
+                if state.isAuthed {
+                    // Each open kicks an immediate refresh so the user sees the
+                    // freshest state without waiting on the poll cadence.
+                    if !state.isRefreshing { await state.refresh() }
+                } else if !didOfferSignIn {
+                    didOfferSignIn = true
+                    openWindow(id: "welcome")
+                    AppWindowController.bringWelcomeToFrontAfterOpen()
                 }
-            } else if state.isAuthed {
-                // Each subsequent open kicks an immediate refresh so the user
-                // sees the freshest state without waiting on the poll cadence.
-                Task { @MainActor in await state.refresh() }
             }
         }
     }
@@ -471,7 +469,7 @@ private struct RunListView: View {
                                     }
                                 Divider().opacity(0.4)
                             }
-                            LoadMoreFooter()
+                            LoadMoreFooter(shownCount: filtered.count)
                         }
                     }
                     // A new run (e.g. the yellow "running" indicator) is inserted at
@@ -510,7 +508,9 @@ private struct RunListView: View {
 }
 
 private struct LoadMoreFooter: View {
+    let shownCount: Int
     @Environment(AppState.self) private var state
+    @State private var autoLoadedCount: Int?
 
     var body: some View {
         Group {
@@ -535,7 +535,12 @@ private struct LoadMoreFooter: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(Color.sprocketAccent)
                 .onAppear {
-                    // Auto-load when the user scrolls the sentinel into view.
+                    // Auto-load when the user scrolls the sentinel into view. The
+                    // button reappears after every load, so stop once a load adds
+                    // no rows; otherwise a filter with few matches keeps paging
+                    // until it has downloaded every run.
+                    guard autoLoadedCount != shownCount else { return }
+                    autoLoadedCount = shownCount
                     Task { await state.loadMoreRuns() }
                 }
             } else if !state.runs.isEmpty {

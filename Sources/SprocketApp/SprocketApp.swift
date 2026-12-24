@@ -23,6 +23,9 @@ struct SprocketApp: App {
         _updater = State(initialValue: u)
         Notifier.requestAuthorizationIfNeeded()
         MenuBarContextMenu.shared.install(state: s, updater: u)
+        if !mock {
+            Task { await s.bootstrap() }
+        }
     }
 
     var body: some Scene {
