@@ -10,17 +10,17 @@ permissions:
 
 jobs:
   release:
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    # codesign fails with errSecInternalComponent on the self-hosted mac-mini
+    # runner, so signed releases stay on GitHub-hosted macOS.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
       - name: Show toolchain
         run: swift --version
 
-      # Xcode 27's default build system collides the "Sprocket" and "sprocket"
-      # products on case-insensitive APFS, so use the native one.
       - name: Test
-        run: swift test --parallel --build-system native
+        run: swift test --parallel
 
       - name: Import Developer ID certificate
         env:
@@ -45,14 +45,6 @@ jobs:
             -t cert \
             -f pkcs12 \
             -k "$keychain_path"
-
-          # codesign needs Apple's intermediate to build the certificate chain.
-          # GitHub-hosted images preinstall it; the Mac mini doesn't have it.
-          intermediate_path="$RUNNER_TEMP/DeveloperIDG2CA.cer"
-          curl -fsSL --retry 3 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$intermediate_path"
-          echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  $intermediate_path" | shasum -a 256 -c -
-          security import "$intermediate_path" -k "$keychain_path"
-
           security list-keychains -d user -s "$keychain_path"
           security default-keychain -s "$keychain_path"
           security set-key-partition-list \
