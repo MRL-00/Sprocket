@@ -340,6 +340,72 @@ struct ActionsUsageTests {
         #expect(finished.id == 1)
     }
 
+    @MainActor
+    private func makeState(serving server: FakeHistoryServer, snapshotURL: URL) -> AppState {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        StubURLProtocol.handler = server.respond
+        let settings = AppSettings(defaults: UserDefaults(suiteName: "sprocket.tests.paged")!)
+        settings.pauseOnNoNetwork = false
+        return AppState(
+            settings: settings,
+            client: GitHubClient(
+                config: GitHubClientConfig(baseURL: URL(string: "https://api.example.test")!),
+                session: URLSession(configuration: config)
+            ),
+            snapshotURL: snapshotURL
+        )
+    }
+
+    @MainActor
+    @Test("refresh keeps loaded history without gaps and finishes older live runs")
+    func refreshKeepsLoadedHistory() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        // Run 12 is live and sits on page 2 of 20 runs.
+        let server = FakeHistoryServer(runs: (1...20).reversed().map { (id: $0, live: $0 == 12) })
+        let state = makeState(serving: server, snapshotURL: file)
+        state.isAuthed = true
+
+        await state.refresh()
+        await state.loadMoreRuns()
+        #expect(state.runs.map(\.id) == Array((11...20).reversed()))
+
+        // Two new runs arrive, run 12 finishes, and run 15 is deleted.
+        server.runs = [(22, false), (21, false)] + server.runs.filter { $0.id != 15 }.map { ($0.id, false) }
+        await state.refresh()
+        #expect(state.runs.map(\.id) == [22, 21, 20, 19, 18, 17, 16, 14, 13, 12])
+        #expect(!state.hasLiveRuns)
+
+        // Nothing is live now, so a refresh only needs page 1.
+        server.requests = []
+        await state.refresh()
+        #expect(server.requests.filter { $0.contains("actions/runs") } == ["/repos/acme/app/actions/runs#1"])
+        #expect(!server.requests.contains("/user#1"))
+
+        await state.loadMoreRuns()
+        #expect(state.runs.map(\.id) == [22, 21, 20, 19, 18, 17, 16, 14, 13, 12, 11, 10, 9, 8, 7])
+    }
+
+    @MainActor
+    @Test("the last refresh is shown on the next launch")
+    func snapshotSurvivesRelaunch() async {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathComponent("snapshot.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let server = FakeHistoryServer(runs: (1...8).reversed().map { (id: $0, live: false) })
+        let first = makeState(serving: server, snapshotURL: file)
+        first.isAuthed = true
+        await first.refresh()
+
+        let relaunched = makeState(serving: server, snapshotURL: file)
+        relaunched.restoreSnapshot()
+        #expect(relaunched.runs == first.runs)
+        #expect(relaunched.runs.map(\.id) == [8, 7, 6, 5, 4])
+        #expect(relaunched.user?.login == "mattnz")
+        #expect(relaunched.repositories.map(\.fullName) == ["acme/app"])
+    }
+
     private static func workflowRunsBody(id: Int) -> String {
         """
         {
@@ -365,6 +431,44 @@ struct ActionsUsageTests {
           ]
         }
         """
+    }
+}
+
+/// Serves `/user`, one repo, and its runs (newest first), five per page.
+private final class FakeHistoryServer: @unchecked Sendable {
+    var runs: [(id: Int, live: Bool)]
+    var requests: [String] = []
+
+    init(runs: [(id: Int, live: Bool)]) {
+        self.runs = runs
+    }
+
+    func respond(to request: URLRequest) -> (Data, HTTPURLResponse) {
+        let url = request.url!
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let page = query.first { $0.name == "page" }?.value.flatMap(Int.init) ?? 1
+        requests.append("\(url.path)#\(page)")
+        var status = 200
+        var body = ""
+        switch url.path {
+        case "/user":
+            body = #"{"login": "mattnz", "name": null, "id": 1, "avatar_url": null}"#
+        case "/user/repos":
+            body = #"[{"id": 1, "full_name": "acme/app", "archived": false, "fork": false, "owner": {"login": "acme"}}]"#
+        case "/repos/acme/app/actions/runs":
+            let items = runs.dropFirst((page - 1) * 5).prefix(5).map { run in
+                let time = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(run.id * 60)))
+                return """
+                {"id": \(run.id), "status": "\(run.live ? "in_progress" : "completed")",
+                 "conclusion": \(run.live ? "null" : "\"success\""), "created_at": "\(time)",
+                 "html_url": "https://example.com/\(run.id)"}
+                """
+            }
+            body = "{\"workflow_runs\": [\(items.joined(separator: ","))]}"
+        default:
+            status = 404
+        }
+        return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
 }
 

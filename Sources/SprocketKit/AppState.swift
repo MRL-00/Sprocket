@@ -52,8 +52,10 @@ public final class AppState {
     public var isLoadingMore: Bool = false
     /// Repos that may still have older runs to fetch. When empty, the list is exhausted.
     public private(set) var reposWithMoreHistory: Set<String> = []
-    /// Highest page index we've successfully fetched across repos. Refresh resets to 1.
-    private var historyPage: Int = 1
+    /// How many pages of history we hold per repo; repos not listed hold one.
+    private var historyPages: [String: Int] = [:]
+    /// Repos whose last fetched page was short, so there is nothing older to load.
+    private var exhaustedRepos: Set<String> = []
     /// How many merged runs are currently revealed to the UI. Starts at `displayChunk`,
     /// grows in `displayChunk` increments via `loadMoreRuns`.
     public private(set) var displayLimit: Int = AppState.displayChunk
@@ -87,6 +89,11 @@ public final class AppState {
     private let fastLaneSeconds: Int = 15
     private let longRunAlertIntervalSeconds: Int = 10
     private var lastFullRefreshAttempt: Date?
+    private var bootstrapTask: Task<Void, Never>?
+    /// The profile rarely changes, so one fetch per session is enough.
+    private var hasFetchedUser = false
+    private let snapshotURL: URL
+    private var savedSnapshot: Snapshot?
     private var lastActionsUsageRefresh: Date?
     private var lastActionsUsageScopeKey: String?
     private var longRunAlertsFired: Set<Int64> = []
@@ -98,9 +105,14 @@ public final class AppState {
 
     public var isPolling: Bool { pollTask != nil }
 
-    public init(settings: AppSettings = AppSettings(), client: GitHubClient = GitHubClient()) {
+    public init(
+        settings: AppSettings = AppSettings(),
+        client: GitHubClient = GitHubClient(),
+        snapshotURL: URL = AppSettings.cacheDirectory.appendingPathComponent("snapshot.json")
+    ) {
         self.settings = settings
         self.client = client
+        self.snapshotURL = snapshotURL
         self.density = settings.density
         #if canImport(Network)
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -222,9 +234,17 @@ public final class AppState {
         self.longRunAlertsFired = []
     }
 
-    /// Called once on launch: pull saved credentials + Client ID, set them on
-    /// the client, and refresh data if signed in.
+    /// Pull saved credentials + Client ID, set them on the client, show the last
+    /// saved runs, and start polling if signed in. Runs once per launch; later
+    /// calls wait for that run to finish.
     public func bootstrap() async {
+        if bootstrapTask == nil {
+            bootstrapTask = Task { await performBootstrap() }
+        }
+        await bootstrapTask?.value
+    }
+
+    private func performBootstrap() async {
         let storedID = await auth.clientID()
         stateLog.info("bootstrap — clientID=\(storedID ?? "nil")")
         await applyGitHubClientSettings()
@@ -233,10 +253,40 @@ public final class AppState {
         if let creds = await auth.loadCredentials() {
             stateLog.info("bootstrap — token loaded (\(creds.token.count) chars)")
             await client.setToken(creds.token)
+            restoreSnapshot()
             isAuthed = true
             startPolling()
         } else {
             stateLog.info("bootstrap — no token in keychain")
+        }
+    }
+
+    /// Show the runs from the last session until the first refresh lands. They
+    /// don't go to `monitor`, so runs that finished while Sprocket was closed
+    /// don't notify.
+    func restoreSnapshot() {
+        guard let data = try? Data(contentsOf: snapshotURL),
+              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
+        user = snapshot.user
+        repositories = snapshot.repositories.map { settings.applyPreferences(to: $0) }
+        runs = snapshot.runs
+        lastRefresh = snapshot.savedAt
+        savedSnapshot = snapshot
+    }
+
+    /// Save only when something changed, so idle polling doesn't write to disk.
+    private func saveSnapshot(runs: [WorkflowRun]) {
+        guard let user else { return }
+        if let saved = savedSnapshot,
+           saved.user == user, saved.repositories == repositories, saved.runs == runs { return }
+        let snapshot = Snapshot(user: user, repositories: repositories, runs: runs, savedAt: Date())
+        do {
+            try FileManager.default.createDirectory(
+                at: snapshotURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(snapshot).write(to: snapshotURL, options: .atomic)
+            savedSnapshot = snapshot
+        } catch {
+            stateLog.info("snapshot save failed — \(error)")
         }
     }
 
@@ -327,6 +377,7 @@ public final class AppState {
     }
 
     public func applyGitHubClientSettings() async {
+        hasFetchedUser = false
         await client.setBaseURL(settings.resolvedGitHubAPIBaseURL)
         await client.setUserAgent(settings.resolvedUserAgent)
     }
@@ -474,6 +525,7 @@ public final class AppState {
         await auth.clearCredentials()
         await client.setToken(nil)
         isAuthed = false
+        clearSession()
         user = nil
         runs = []
         repositories = []
@@ -484,6 +536,17 @@ public final class AppState {
         lastActionsUsageRefresh = nil
         lastActionsUsageScopeKey = nil
         longRunAlertsFired = []
+    }
+
+    /// Forget what belongs to the signed-in account besides the published state.
+    private func clearSession() {
+        hasFetchedUser = false
+        savedSnapshot = nil
+        try? FileManager.default.removeItem(at: snapshotURL)
+        historyPages = [:]
+        exhaustedRepos = []
+        reposWithMoreHistory = []
+        displayLimit = Self.displayChunk
     }
 
     public func reconfigureOAuthApp() {
@@ -504,6 +567,7 @@ public final class AppState {
     public func resetAllData() async {
         stopPolling()
         stopLongRunAlertEvaluation()
+        isAuthed = false
         await auth.clearCredentials()
         await auth.setClientID(nil)
         settings.resetAll()
@@ -522,7 +586,6 @@ public final class AppState {
         orgScope = "All accounts"
         filter = .all
         freeTextFilter = ""
-        isAuthed = false
         welcomeStep = 1
         clientIDDraft = ""
         pendingUserCode = nil
@@ -534,10 +597,8 @@ public final class AppState {
         lastActionsUsageScopeKey = nil
         longRunAlertsFired = []
         mockMode = false
-        historyPage = 1
-        reposWithMoreHistory = []
+        clearSession()
         isLoadingMore = false
-        displayLimit = Self.displayChunk
         _ = await monitor.ingest([])
     }
 
@@ -556,23 +617,38 @@ public final class AppState {
         defer { isRefreshing = false }
         stateLog.info("refresh started")
         do {
-            let me = try await client.currentUser()
-            user = me
-            stateLog.info("refresh — user=\(me.login)")
+            if !hasFetchedUser {
+                let me = try await client.currentUser()
+                user = me
+                hasFetchedUser = true
+                stateLog.info("refresh — user=\(me.login)")
+            }
             let repoCap = settings.maxReposToScan
             let perPage = Self.apiPerRepoPage
             let repos = try await discoverRepositories(unmutedTarget: repoCap)
             repositories = repos
             stateLog.info("refresh — \(repos.count) repos")
             let candidates = Array(repos.filter({ $0.watching && !$0.muted }).prefix(repoCap))
-            var allRuns: [WorkflowRun] = []
-            var reposWithMore: Set<String> = []
+            let liveIDs = Dictionary(grouping: runs.filter { $0.effective.isLive }, by: \.repo)
+                .mapValues { Set($0.map(\.id)) }
+            var fetched: [String: [WorkflowRun]] = [:]
             var failures: [RepositoryRefreshFailure] = []
             await withTaskGroup(of: RepositoryRunPageResult.self) { group in
                 for repo in candidates {
+                    let pages = historyPages[repo.fullName, default: 1]
+                    let live = liveIDs[repo.fullName] ?? []
                     group.addTask { [client] in
                         do {
-                            let runs = try await client.listRuns(repo: repo, perPage: perPage, page: 1)
+                            var runs = try await client.listRuns(repo: repo, perPage: perPage, page: 1)
+                            var ids = Set(runs.map(\.id))
+                            var page = 1
+                            // An older run that is still live only finishes in our
+                            // list if we re-fetch the page it is on.
+                            while page < pages, !live.isSubset(of: ids) {
+                                page += 1
+                                let older = try await client.listRuns(repo: repo, perPage: perPage, page: page)
+                                runs += older.filter { ids.insert($0.id).inserted }
+                            }
                             return RepositoryRunPageResult(fullName: repo.fullName, runs: runs, errorMessage: nil)
                         } catch {
                             return RepositoryRunPageResult(fullName: repo.fullName, runs: [], errorMessage: String(describing: error))
@@ -580,24 +656,31 @@ public final class AppState {
                     }
                 }
                 for await result in group {
-                    allRuns.append(contentsOf: result.runs)
-                    if result.runs.count >= perPage { reposWithMore.insert(result.fullName) }
                     if let message = result.errorMessage {
                         failures.append(RepositoryRefreshFailure(repository: result.fullName, message: message))
+                    } else {
+                        fetched[result.fullName] = result.runs
                     }
                 }
             }
+            guard isAuthed else { return }
             repositoryRefreshFailures = failures.sorted { $0.repository < $1.repository }
-            if !failures.isEmpty {
-                let failedRepos = Set(failures.map(\.repository))
-                allRuns.append(contentsOf: runs.filter { failedRepos.contains($0.repo) })
+            // A repo that leaves the scan loses its runs, so it starts over at page 1.
+            let scanned = Set(candidates.map(\.fullName))
+            historyPages = historyPages.filter { scanned.contains($0.key) }
+            exhaustedRepos.formIntersection(scanned)
+            let held = Dictionary(grouping: runs, by: \.repo)
+            var allRuns = failures.flatMap { held[$0.repository] ?? [] }
+            var newestPages = allRuns
+            for (repo, page) in fetched {
+                allRuns += keepingHistory(of: repo, held: held[repo] ?? [], fetched: page)
+                newestPages += page.prefix(perPage)
             }
-            historyPage = 1
-            reposWithMoreHistory = reposWithMore
-            displayLimit = Self.displayChunk
+            reposWithMoreHistory = Set(fetched.filter { $0.value.count >= perPage }.keys).subtracting(exhaustedRepos)
             let sorted = allRuns.sorted { $0.startedAt > $1.startedAt }
-            let events = await monitor.ingest(sorted)
             self.runs = sorted
+            saveSnapshot(runs: newestPages.sorted { $0.startedAt > $1.startedAt })
+            let events = await monitor.ingest(sorted)
             self.rateLimit = await client.rateLimit
             await refreshActionsUsageForCurrentScopeIfNeeded()
             self.lastRefresh = Date()
@@ -610,6 +693,23 @@ public final class AppState {
             repositoryRefreshFailures = []
             stateLog.info("refresh failed — \(error)")
         }
+    }
+
+    /// Combine freshly fetched runs with the older pages already loaded for a
+    /// repo, holding exactly the pages `historyPages` says we have. New runs push
+    /// the oldest ones onto the next page, so the next load picks them up again.
+    private func keepingHistory(of repo: String, held: [WorkflowRun], fetched: [WorkflowRun]) -> [WorkflowRun] {
+        let pages = historyPages[repo, default: 1]
+        guard pages > 1, fetched.count >= Self.apiPerRepoPage,
+              let oldest = fetched.map(\.createdAt).min() else { return fetched }
+        let ids = Set(fetched.map(\.id))
+        let older = held
+            .filter { $0.createdAt <= oldest && !ids.contains($0.id) }
+            .sorted { $0.createdAt > $1.createdAt }
+        let combined = fetched + older
+        let limit = pages * Self.apiPerRepoPage
+        if combined.count > limit { exhaustedRepos.remove(repo) }
+        return Array(combined.prefix(limit))
     }
 
     /// Fast-lane refresh: re-fetch only the repos that have a live run and merge
@@ -670,18 +770,18 @@ public final class AppState {
         defer { isLoadingMore = false }
 
         let perPage = Self.apiPerRepoPage
-        let nextPage = historyPage + 1
         let candidateNames = reposWithMoreHistory
         let candidates = repositories.filter {
             $0.watching && !$0.muted && candidateNames.contains($0.fullName)
         }
-        stateLog.info("loadMore — fetching page \(nextPage) from \(candidates.count) repos")
+        stateLog.info("loadMore — fetching older runs from \(candidates.count) repos")
 
         var newRuns: [WorkflowRun] = []
         var stillMore: Set<String> = []
         var failures: [RepositoryRefreshFailure] = []
         await withTaskGroup(of: RepositoryRunPageResult.self) { group in
             for repo in candidates {
+                let nextPage = historyPages[repo.fullName, default: 1] + 1
                 group.addTask { [client] in
                     do {
                         let page = try await client.listRuns(repo: repo, perPage: perPage, page: nextPage)
@@ -692,13 +792,20 @@ public final class AppState {
                 }
             }
             for await result in group {
-                newRuns.append(contentsOf: result.runs)
-                if result.runs.count >= perPage { stillMore.insert(result.fullName) }
                 if let message = result.errorMessage {
                     failures.append(RepositoryRefreshFailure(repository: result.fullName, message: message))
+                    continue
+                }
+                newRuns.append(contentsOf: result.runs)
+                historyPages[result.fullName, default: 1] += 1
+                if result.runs.count >= perPage {
+                    stillMore.insert(result.fullName)
+                } else {
+                    exhaustedRepos.insert(result.fullName)
                 }
             }
         }
+        guard isAuthed else { return }
         if !failures.isEmpty {
             mergeRepositoryRefreshFailures(failures)
         }
@@ -708,11 +815,10 @@ public final class AppState {
             for run in newRuns { byID[run.id] = run }
             runs = byID.values.sorted { $0.startedAt > $1.startedAt }
         }
-        historyPage = nextPage
         reposWithMoreHistory = stillMore
         displayLimit = nextLimit
         rateLimit = await client.rateLimit
-        stateLog.info("loadMore OK — page \(nextPage), +\(newRuns.count) runs, displayLimit=\(self.displayLimit), \(stillMore.count) repos still have history")
+        stateLog.info("loadMore OK — +\(newRuns.count) runs, displayLimit=\(self.displayLimit), \(stillMore.count) repos still have history")
     }
 
     public func togglePinned(_ run: WorkflowRun) {
@@ -902,6 +1008,14 @@ private struct ActionsUsageOwner: Sendable, Hashable {
     var key: String {
         "\(isOrg ? "org" : "user"):\(name)"
     }
+}
+
+/// The last refresh, saved to disk so the next launch has runs to show.
+private struct Snapshot: Codable {
+    let user: GitHubUser
+    let repositories: [Repository]
+    let runs: [WorkflowRun]
+    let savedAt: Date
 }
 
 private struct RepositoryRunPageResult: Sendable {
