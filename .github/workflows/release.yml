@@ -11,18 +11,16 @@ permissions:
 jobs:
   release:
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
-    env:
-      # Xcode 27's build system collides the "Sprocket" and "sprocket" products on
-      # case-insensitive APFS, so build with Xcode 26 like the macos-26 image did.
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
 
       - name: Show toolchain
         run: swift --version
 
+      # Xcode 27's default build system collides the "Sprocket" and "sprocket"
+      # products on case-insensitive APFS, so use the native one.
       - name: Test
-        run: swift test --parallel
+        run: swift test --parallel --build-system native
 
       - name: Import Developer ID certificate
         env:
