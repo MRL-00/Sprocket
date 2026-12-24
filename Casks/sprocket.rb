@@ -1,6 +1,6 @@
 cask "sprocket" do
-  version "0.2.3"
-  sha256 "22da206c4c9e16033e1b2dc9eccf3fea9ea99baf5b77cad40e3c2685f3bcd6a6"
+  version "0.2.6"
+  sha256 "3620bcc36eb4f957d3c6232d13134dff93d39ca99339113a2e3dfbd14c268084"
 
   url "https://github.com/MRL-00/Sprocket/releases/download/v#{version}/Sprocket-#{version}-macos.zip"
   name "Sprocket"
